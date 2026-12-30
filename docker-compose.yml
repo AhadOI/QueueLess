@@ -1,0 +1,16 @@
+# Local PostgreSQL for development. Start with: docker compose up -d db
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: queueless-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: queueless
+      POSTGRES_PASSWORD: queueless
+      POSTGRES_DB: queueless
+    ports:
+      - "5432:5432"
+    volumes:
+      - queueless-pgdata:/var/lib/postgresql/data
+volumes:
+  queueless-pgdata:

@@ -1,0 +1,26 @@
+# Render Blueprint for QueueLess Backend API + Socket.IO
+# Connect your GitHub repo in Render, configure DATABASE_URL (Neon/Supabase/Render Postgres)
+# and CORS_ORIGINS (your Vercel frontend URL).
+services:
+  - type: web
+    name: queueless-api
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build -w backend
+    startCommand: npm run start:prod -w backend
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 12h
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: none
+      - key: DATABASE_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false

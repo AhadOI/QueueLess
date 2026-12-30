@@ -1,0 +1,411 @@
+// =============================================================================
+// QueueLess — database schema (PostgreSQL + Prisma)
+// =============================================================================
+//
+// Design notes (see README "Database design" for the long version):
+//
+// * Organisation is the tenant root. Every operational record (service, queue,
+//   counter, token, event) carries an `organisationId` so that every query can
+//   be scoped to one tenant and indexes can be organisation-first.
+// * A User has a *global* role (CUSTOMER / STAFF / ADMIN) used for routing and
+//   coarse access checks, and *per-organisation* membership rows
+//   (OrganisationMember) that grant STAFF or ADMIN rights inside one tenant.
+// * Token numbers are generated from `Queue.nextTokenNumber` while holding a
+//   row lock on the queue (SELECT ... FOR UPDATE). The composite unique
+//   constraint (queueId, operatingDay, sequence) is the final safety net: even
+//   if application logic were wrong, the database refuses duplicates.
+// * Tokens are never deleted. Closing a queue or archiving a service keeps the
+//   full history for analytics.
+// * All primary keys are UUIDs.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------------------------------------------------
+// Enums
+// ----------------------------------------------------------------------------
+
+enum UserRole {
+  CUSTOMER
+  STAFF
+  ADMIN
+}
+
+enum MemberRole {
+  ADMIN
+  STAFF
+}
+
+enum OrganisationType {
+  HOSPITAL
+  BANK
+  EDUCATION
+  GOVERNMENT
+  SALON
+  LABORATORY
+  SERVICE_CENTRE
+  OTHER
+}
+
+enum QueueStatus {
+  OPEN // accepting joins, tokens can be called
+  PAUSED // temporarily halted: no joins, no calls
+  CLOSED // no new joins; remaining tokens may still be drained
+}
+
+enum CounterStatus {
+  OPEN // staffed and able to call tokens
+  CLOSED // not currently serving (e.g. break, end of shift, offline)
+}
+
+enum TokenStatus {
+  WAITING
+  CALLED
+  SERVING
+  COMPLETED
+  SKIPPED
+  CANCELLED
+  NO_SHOW
+}
+
+enum JoiningType {
+  REMOTE
+  WALK_IN
+}
+
+enum NotificationType {
+  TOKEN_CREATED
+  POSITION_UPDATE
+  TURN_APPROACHING
+  TOKEN_CALLED
+  TOKEN_RECALLED
+  TOKEN_SERVING
+  TOKEN_COMPLETED
+  TOKEN_SKIPPED
+  TOKEN_CANCELLED
+  TOKEN_NO_SHOW
+  QUEUE_PAUSED
+  QUEUE_RESUMED
+  QUEUE_CLOSED
+  QUEUE_OPENED
+  GENERAL
+}
+
+enum NotificationChannel {
+  IN_APP
+  EMAIL
+  SMS
+  PUSH
+}
+
+enum QueueEventType {
+  TOKEN_JOINED
+  TOKEN_CALLED
+  TOKEN_RECALLED
+  TOKEN_SERVING
+  TOKEN_COMPLETED
+  TOKEN_SKIPPED
+  TOKEN_CANCELLED
+  TOKEN_NO_SHOW
+  QUEUE_CREATED
+  QUEUE_UPDATED
+  QUEUE_OPENED
+  QUEUE_PAUSED
+  QUEUE_RESUMED
+  QUEUE_CLOSED
+  COUNTER_OPENED
+  COUNTER_CLOSED
+}
+
+// ----------------------------------------------------------------------------
+// Identity
+// ----------------------------------------------------------------------------
+
+model User {
+  id           String    @id @default(uuid()) @db.Uuid
+  name         String
+  email        String    @unique
+  phone        String?
+  passwordHash String    @map("password_hash")
+  role         UserRole  @default(CUSTOMER)
+  isActive     Boolean   @default(true) @map("is_active")
+  /// Incremented to invalidate every JWT issued before (logout-all, deactivate, password change).
+  tokenVersion Int       @default(0) @map("token_version")
+  lastLoginAt  DateTime? @map("last_login_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+
+  memberships        OrganisationMember[]
+  counterAssignments CounterAssignment[]
+  tokens             Token[]              @relation("CustomerTokens")
+  servedTokens       Token[]              @relation("ServedByTokens")
+  notifications      Notification[]
+  queueEvents        QueueEvent[]
+
+  @@map("users")
+}
+
+model Organisation {
+  id                     String           @id @default(uuid()) @db.Uuid
+  slug                   String           @unique
+  name                   String
+  description            String?
+  organisationType       OrganisationType @default(OTHER) @map("organisation_type")
+  address                String?
+  city                   String?
+  contactEmail           String?          @map("contact_email")
+  contactPhone           String?          @map("contact_phone")
+  logoUrl                String?          @map("logo_url")
+  /// IANA timezone used to compute the operating day for token sequences.
+  timezone               String           @default("UTC")
+  /// { mon: { open: "09:00", close: "17:00", closed: false }, ... }
+  operatingHours         Json?            @map("operating_hours")
+  /// When true, joins outside operating hours are rejected.
+  enforceOperatingHours  Boolean          @default(false) @map("enforce_operating_hours")
+  allowCustomerCancel    Boolean          @default(true) @map("allow_customer_cancel")
+  staffCanCancel         Boolean          @default(true) @map("staff_can_cancel")
+  /// "Your turn is approaching" fires when people-ahead drops to this number.
+  approachingThreshold   Int              @default(3) @map("approaching_threshold")
+  /// Optional announcement shown on the public display screen.
+  displayAnnouncement    String?          @map("display_announcement")
+  isActive               Boolean          @default(true) @map("is_active")
+  createdAt              DateTime         @default(now()) @map("created_at")
+  updatedAt              DateTime         @updatedAt @map("updated_at")
+
+  members  OrganisationMember[]
+  services Service[]
+  queues   Queue[]
+  counters Counter[]
+  tokens   Token[]
+  events   QueueEvent[]
+
+  @@index([organisationType])
+  @@index([city])
+  @@map("organisations")
+}
+
+model OrganisationMember {
+  id             String     @id @default(uuid()) @db.Uuid
+  userId         String     @map("user_id") @db.Uuid
+  organisationId String     @map("organisation_id") @db.Uuid
+  role           MemberRole
+  isActive       Boolean    @default(true) @map("is_active")
+  createdAt      DateTime   @default(now()) @map("created_at")
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organisationId])
+  @@index([organisationId, role])
+  @@map("organisation_members")
+}
+
+// ----------------------------------------------------------------------------
+// Service catalogue
+// ----------------------------------------------------------------------------
+
+model Service {
+  id                   String   @id @default(uuid()) @db.Uuid
+  organisationId       String   @map("organisation_id") @db.Uuid
+  name                 String
+  description          String?
+  /// Configured average minutes per customer; blended with observed data for ETAs.
+  averageServiceTime   Int      @default(5) @map("average_service_time")
+  remoteJoiningEnabled Boolean  @default(true) @map("remote_joining_enabled")
+  walkInEnabled        Boolean  @default(true) @map("walk_in_enabled")
+  isActive             Boolean  @default(true) @map("is_active")
+  createdAt            DateTime @default(now()) @map("created_at")
+  updatedAt            DateTime @updatedAt @map("updated_at")
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  queues       Queue[]
+
+  @@index([organisationId, isActive])
+  @@map("services")
+}
+
+model Queue {
+  id              String      @id @default(uuid()) @db.Uuid
+  organisationId  String      @map("organisation_id") @db.Uuid
+  serviceId       String      @map("service_id") @db.Uuid
+  name            String
+  tokenPrefix     String      @map("token_prefix")
+  /// Maximum simultaneously active tokens (WAITING/CALLED/SERVING). null = unlimited.
+  maxCapacity     Int?        @map("max_capacity")
+  status          QueueStatus @default(CLOSED)
+  /// Operating day (YYYY-MM-DD in the organisation timezone) that nextTokenNumber belongs to.
+  operatingDay    String?     @map("operating_day")
+  nextTokenNumber Int         @default(1) @map("next_token_number")
+  /// Optional per-queue override of organisation operating hours.
+  operatingHours  Json?       @map("operating_hours")
+  isArchived      Boolean     @default(false) @map("is_archived")
+  createdAt       DateTime    @default(now()) @map("created_at")
+  updatedAt       DateTime    @updatedAt @map("updated_at")
+
+  organisation Organisation   @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  service      Service        @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  tokens       Token[]
+  counters     CounterQueue[]
+  events       QueueEvent[]
+
+  @@index([organisationId, status])
+  @@index([serviceId])
+  @@map("queues")
+}
+
+// ----------------------------------------------------------------------------
+// Counters & staff assignment
+// ----------------------------------------------------------------------------
+
+model Counter {
+  id             String        @id @default(uuid()) @db.Uuid
+  organisationId String        @map("organisation_id") @db.Uuid
+  name           String
+  status         CounterStatus @default(CLOSED)
+  /// Administrative switch. Inactive counters cannot be opened or call tokens.
+  isActive       Boolean       @default(true) @map("is_active")
+  currentTokenId String?       @unique @map("current_token_id") @db.Uuid
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  organisation Organisation        @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  currentToken Token?              @relation("CounterCurrentToken", fields: [currentTokenId], references: [id], onDelete: SetNull)
+  tokens       Token[]             @relation("CounterTokens")
+  queues       CounterQueue[]
+  assignments  CounterAssignment[]
+  events       QueueEvent[]
+
+  @@unique([organisationId, name])
+  @@map("counters")
+}
+
+/// Which queues (and therefore services) a counter serves.
+model CounterQueue {
+  counterId String @map("counter_id") @db.Uuid
+  queueId   String @map("queue_id") @db.Uuid
+
+  counter Counter @relation(fields: [counterId], references: [id], onDelete: Cascade)
+  queue   Queue   @relation(fields: [queueId], references: [id], onDelete: Cascade)
+
+  @@id([counterId, queueId])
+  @@index([queueId])
+  @@map("counter_queues")
+}
+
+/// Which staff members may operate a counter.
+model CounterAssignment {
+  id          String   @id @default(uuid()) @db.Uuid
+  counterId   String   @map("counter_id") @db.Uuid
+  staffUserId String   @map("staff_user_id") @db.Uuid
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  counter Counter @relation(fields: [counterId], references: [id], onDelete: Cascade)
+  staff   User    @relation(fields: [staffUserId], references: [id], onDelete: Cascade)
+
+  @@unique([counterId, staffUserId])
+  @@index([staffUserId])
+  @@map("counter_assignments")
+}
+
+// ----------------------------------------------------------------------------
+// Tokens — the heart of the system
+// ----------------------------------------------------------------------------
+
+model Token {
+  id                  String      @id @default(uuid()) @db.Uuid
+  organisationId      String      @map("organisation_id") @db.Uuid
+  queueId             String      @map("queue_id") @db.Uuid
+  /// null for walk-ins registered by staff without an account.
+  customerId          String?     @map("customer_id") @db.Uuid
+  guestName           String?     @map("guest_name")
+  guestPhone          String?     @map("guest_phone")
+  counterId           String?     @map("counter_id") @db.Uuid
+  servedByUserId      String?     @map("served_by_user_id") @db.Uuid
+  sequence            Int
+  tokenNumber         String      @map("token_number")
+  operatingDay        String      @map("operating_day")
+  status              TokenStatus @default(WAITING)
+  joiningType         JoiningType @default(REMOTE) @map("joining_type")
+  recallCount         Int         @default(0) @map("recall_count")
+  cancelReason        String?     @map("cancel_reason")
+  /// Notification bookkeeping so customers are not spammed.
+  approachingNotified Boolean     @default(false) @map("approaching_notified")
+  lastNotifiedAhead   Int?        @map("last_notified_ahead")
+  joinedAt            DateTime    @default(now()) @map("joined_at")
+  calledAt            DateTime?   @map("called_at")
+  serviceStartedAt    DateTime?   @map("service_started_at")
+  completedAt         DateTime?   @map("completed_at")
+  skippedAt           DateTime?   @map("skipped_at")
+  cancelledAt         DateTime?   @map("cancelled_at")
+  updatedAt           DateTime    @updatedAt @map("updated_at")
+
+  organisation   Organisation   @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  queue          Queue          @relation(fields: [queueId], references: [id], onDelete: Cascade)
+  customer       User?          @relation("CustomerTokens", fields: [customerId], references: [id], onDelete: SetNull)
+  servedBy       User?          @relation("ServedByTokens", fields: [servedByUserId], references: [id], onDelete: SetNull)
+  counter        Counter?       @relation("CounterTokens", fields: [counterId], references: [id], onDelete: SetNull)
+  currentCounter Counter?       @relation("CounterCurrentToken")
+  notifications  Notification[]
+  events         QueueEvent[]
+
+  @@unique([queueId, operatingDay, sequence])
+  @@unique([queueId, operatingDay, tokenNumber])
+  @@index([queueId, operatingDay, status, sequence])
+  @@index([customerId, status])
+  @@index([counterId, status])
+  @@index([organisationId, joinedAt])
+  @@map("tokens")
+}
+
+// ----------------------------------------------------------------------------
+// Notifications & audit log
+// ----------------------------------------------------------------------------
+
+model Notification {
+  id        String              @id @default(uuid()) @db.Uuid
+  userId    String              @map("user_id") @db.Uuid
+  tokenId   String?             @map("token_id") @db.Uuid
+  title     String
+  message   String
+  type      NotificationType
+  channel   NotificationChannel @default(IN_APP)
+  isRead    Boolean             @default(false) @map("is_read")
+  createdAt DateTime            @default(now()) @map("created_at")
+
+  user  User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token Token? @relation(fields: [tokenId], references: [id], onDelete: SetNull)
+
+  @@index([userId, isRead, createdAt])
+  @@map("notifications")
+}
+
+/// Append-only audit log of everything that happens to queues and tokens.
+model QueueEvent {
+  id             String         @id @default(uuid()) @db.Uuid
+  organisationId String         @map("organisation_id") @db.Uuid
+  queueId        String?        @map("queue_id") @db.Uuid
+  tokenId        String?        @map("token_id") @db.Uuid
+  counterId      String?        @map("counter_id") @db.Uuid
+  staffUserId    String?        @map("staff_user_id") @db.Uuid
+  eventType      QueueEventType @map("event_type")
+  metadata       Json?
+  createdAt      DateTime       @default(now()) @map("created_at")
+
+  organisation Organisation @relation(fields: [organisationId], references: [id], onDelete: Cascade)
+  queue        Queue?       @relation(fields: [queueId], references: [id], onDelete: SetNull)
+  token        Token?       @relation(fields: [tokenId], references: [id], onDelete: SetNull)
+  counter      Counter?     @relation(fields: [counterId], references: [id], onDelete: SetNull)
+  staff        User?        @relation(fields: [staffUserId], references: [id], onDelete: SetNull)
+
+  @@index([organisationId, createdAt])
+  @@index([queueId, createdAt])
+  @@index([staffUserId, createdAt])
+  @@map("queue_events")
+}
